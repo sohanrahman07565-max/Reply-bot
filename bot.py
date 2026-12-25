@@ -1,4 +1,4 @@
-"""A text-only Telegram reply bot. Requires Python 3.10+."""
+"""Telegram text and local voice reply bot. Requires Python 3.10+."""
 import getpass
 import threading
 import json
@@ -219,6 +219,88 @@ def dispatch(bot, msg, call):
     call("sendMessage", **payload)
 
 
+
+def voice_dispatch(bot, msg, call, token):
+    import tempfile
+    import subprocess
+    import wave
+    import uuid
+    global _stt, _tts
+    user = msg.get("from", {})
+    if user.get("is_bot") or not user.get("id"):
+        return
+    if msg["chat"]["type"] != "private" and msg.get("reply_to_message", {}).get("from", {}).get("username", "").lower() != bot.username:
+        return
+    if bot.setting("enabled", "on") != "on":
+        return
+    chat = msg["chat"]["id"]
+    voice = msg["voice"]
+    if voice.get("duration", 0) > 60 or voice.get("file_size", 0) > 5000000:
+        call("sendMessage", chat_id=chat, text="সর্বোচ্চ ৬০ সেকেন্ডের ভয়েস পাঠান।")
+        return
+    try:
+        from faster_whisper import WhisperModel
+        import torch
+        from transformers import VitsModel, AutoTokenizer
+        import numpy as np
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "input.ogg"
+            out = Path(tmp) / "reply.ogg"
+            wav = Path(tmp) / "reply.wav"
+            info = call("getFile", file_id=voice["file_id"])
+            with urlopen(f"https://api.telegram.org/file/bot{token}/{info['file_path']}", timeout=45) as response:
+                src.write_bytes(response.read(5000001))
+            if src.stat().st_size > 5000000:
+                raise ValueError("Voice too large")
+            call("sendChatAction", chat_id=chat, action="typing")
+            if _stt is None:
+                _stt = WhisperModel("base", device="cpu", compute_type="int8")
+            segments, info = _stt.transcribe(str(src), beam_size=1, vad_filter=True)
+            transcript = " ".join(x.text.strip() for x in segments).strip()
+            if not transcript:
+                call("sendMessage", chat_id=chat, text="ভয়েসটি বুঝতে পারিনি।")
+                return
+            answer = bot.handle(dict(msg, text=transcript))
+            if not answer:
+                return
+            lang = "ben" if re.search(r"[\u0980-\u09ff]", answer) else "eng"
+            try:
+                if _tts is None or _tts[0] != lang:
+                    _tts = None
+                    name = "facebook/mms-tts-" + lang
+                    _tts = (lang, AutoTokenizer.from_pretrained(name), VitsModel.from_pretrained(name).eval())
+                _, tokenizer, model = _tts
+                with torch.inference_mode():
+                    audio = model(**tokenizer(answer[:1000], return_tensors="pt")).waveform.squeeze().cpu().numpy()
+                with wave.open(str(wav), "wb") as f:
+                    f.setnchannels(1)
+                    f.setsampwidth(2)
+                    f.setframerate(model.config.sampling_rate)
+                    f.writeframes((np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes())
+                subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(wav), "-c:a", "libopus", str(out)], check=True, timeout=60)
+                boundary = uuid.uuid4().hex
+                fields = {"chat_id": str(chat), "reply_parameters": json.dumps({"message_id": msg["message_id"], "allow_sending_without_reply": True})}
+                if msg.get("is_topic_message") and msg.get("message_thread_id"):
+                    fields["message_thread_id"] = str(msg["message_thread_id"])
+                body = b""
+                for k, v in fields.items():
+                    body += f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+                body += f'--{boundary}\r\nContent-Disposition: form-data; name="voice"; filename="reply.ogg"\r\nContent-Type: audio/ogg\r\n\r\n'.encode() + out.read_bytes() + f"\r\n--{boundary}--\r\n".encode()
+                req = Request(f"https://api.telegram.org/bot{token}/sendVoice", body, {"Content-Type": "multipart/form-data; boundary=" + boundary})
+                with urlopen(req, timeout=60) as response:
+                    if not json.load(response).get("ok"):
+                        raise ValueError("Voice upload failed")
+            except Exception as exc:
+                print("Voice synthesis failed:", type(exc).__name__, flush=True)
+                call("sendMessage", chat_id=chat, text=answer)
+    except Exception as exc:
+        print("Voice processing failed:", type(exc).__name__, flush=True)
+        call("sendMessage", chat_id=chat, text="ভয়েস প্রসেস করা যায়নি। আবার চেষ্টা করুন।")
+
+_stt = None
+_tts = None
+
+
 def main():
     token = (os.getenv("BOT_TOKEN") or getpass.getpass("BotFather token (hidden): ")).strip()
     if not re.fullmatch(r"[0-9]+:[\w-]+", token, re.ASCII):
@@ -243,7 +325,10 @@ def main():
                 if "message" not in update:
                     continue
                 try:
-                    dispatch(bot, update["message"], call)
+                    if update["message"].get("voice"):
+                        voice_dispatch(bot, update["message"], call, token)
+                    else:
+                        dispatch(bot, update["message"], call)
                 except TelegramError as exc:
                     if exc.code not in (400, 403):
                         raise
