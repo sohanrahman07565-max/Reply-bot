@@ -255,7 +255,9 @@ def voice_dispatch(bot, msg, call, token):
             call("sendChatAction", chat_id=chat, action="typing")
             if _stt is None:
                 _stt = WhisperModel("base", device="cpu", compute_type="int8")
-            segments, info = _stt.transcribe(str(src), beam_size=1, vad_filter=True)
+            pcm = subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(src), "-f", "f32le", "-ac", "1", "-ar", "16000", "pipe:1"], capture_output=True, check=True, timeout=60).stdout
+            samples = np.frombuffer(pcm, dtype="<f4").copy()
+            segments, info = _stt.transcribe(samples, beam_size=1, vad_filter=True)
             transcript = " ".join(x.text.strip() for x in segments).strip()
             if not transcript:
                 call("sendMessage", chat_id=chat, text="ভয়েসটি বুঝতে পারিনি।")
