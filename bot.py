@@ -257,11 +257,12 @@ def voice_dispatch(bot, msg, call, token):
                 _stt = WhisperModel("base", device="cpu", compute_type="int8")
             pcm = subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(src), "-f", "f32le", "-ac", "1", "-ar", "16000", "pipe:1"], capture_output=True, check=True, timeout=60).stdout
             samples = np.frombuffer(pcm, dtype="<f4").copy()
-            segments, info = _stt.transcribe(samples, beam_size=1, vad_filter=True)
+            segments, info = _stt.transcribe(samples, language=os.getenv("VOICE_LANGUAGE", "bn"), beam_size=3, vad_filter=False, condition_on_previous_text=False)
             transcript = " ".join(x.text.strip() for x in segments).strip()
             if not transcript:
                 call("sendMessage", chat_id=chat, text="ভয়েসটি বুঝতে পারিনি।")
                 return
+            print("Voice transcription language:", info.language, flush=True)
             answer = bot.handle(dict(msg, text=transcript))
             if not answer:
                 return
@@ -294,9 +295,13 @@ def voice_dispatch(bot, msg, call, token):
                         raise ValueError("Voice upload failed")
             except Exception as exc:
                 print("Voice synthesis failed:", type(exc).__name__, flush=True)
+                import traceback
+                print("TTS error location:", traceback.extract_tb(exc.__traceback__)[-1], flush=True)
                 call("sendMessage", chat_id=chat, text=answer)
     except Exception as exc:
         print("Voice processing failed:", type(exc).__name__, flush=True)
+        import traceback
+        print("Voice error location:", traceback.extract_tb(exc.__traceback__)[-1], flush=True)
         call("sendMessage", chat_id=chat, text="ভয়েস প্রসেস করা যায়নি। আবার চেষ্টা করুন।")
 
 _stt = None
