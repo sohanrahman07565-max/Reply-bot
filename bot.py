@@ -1,5 +1,6 @@
 """A text-only Telegram reply bot. Requires Python 3.10+."""
 import getpass
+import threading
 import json
 import os
 import re
@@ -17,6 +18,9 @@ HELP = """কোন কথার কী উত্তর দেব, এখান�
 /list — সংরক্ষিত উত্তর দেখুন
 /delete হ্যালো — ‘হ্যালো’ মুছে ফেলুন
 /cancel — চলতি কাজ বাতিল করুন
+/ai on বা /ai off — AI নিয়ন্ত্রণ
+/prompt নির্দেশনা — AI নির্দেশনা পরিবর্তন
+/reset — নিজের AI মেমোরি পরিষ্কার
 
 একবারে সেট করতেও পারেন
 /set হ্যালো | হাই! কেমন আছেন?"""
@@ -33,9 +37,38 @@ class Replies:
         with db:
             db.execute("CREATE TABLE IF NOT EXISTS owner (id INTEGER PRIMARY KEY CHECK(id=1), user_id INTEGER)")
             db.execute("CREATE TABLE IF NOT EXISTS replies (k TEXT PRIMARY KEY, phrase TEXT, answer TEXT)")
+            db.execute("CREATE TABLE IF NOT EXISTS ai_settings (k TEXT PRIMARY KEY, v TEXT)")
+            db.execute("CREATE TABLE IF NOT EXISTS ai_memory (id INTEGER PRIMARY KEY, chat INTEGER, user INTEGER, role TEXT, content TEXT)")
         row = db.execute("SELECT user_id FROM owner").fetchone()
         self.owner = row[0] if row else None
         self.code = None if row else secrets.token_hex(12)
+
+    def setting(self, k, default):
+        row = self.db.execute("SELECT v FROM ai_settings WHERE k=?", (k,)).fetchone()
+        return row[0] if row else default
+
+    def set_setting(self, k, v):
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO ai_settings VALUES (?,?)", (k,v))
+
+    def ai_reply(self, msg, text):
+        chat, user = msg["chat"]["id"], msg["from"]["id"]
+        rows = self.db.execute("SELECT role, content FROM ai_memory WHERE chat=? AND user=? ORDER BY id DESC LIMIT 12", (chat,user)).fetchall()
+        messages = [{"role": "system", "content": self.setting("prompt", "You are DARK AI, a friendly Telegram assistant. Understand Bengali, Banglish and English. Reply in the user's language. Be concise, context-aware and honest. Never invent facts.")}]
+        messages += [{"role": role, "content": content} for role,content in reversed(rows)]
+        messages.append({"role":"user","content":text[:4000]})
+        req = Request("http://127.0.0.1:11434/api/chat", json.dumps({"model":os.getenv("OLLAMA_MODEL","dark-ai"),"messages":messages,"stream":False,"options":{"num_ctx":4096,"num_predict":512}}).encode(), {"Content-Type":"application/json"})
+        try:
+            with urlopen(req, timeout=180) as response:
+                answer = json.load(response)["message"]["content"].strip()
+            if not answer:
+                raise ValueError("Empty response")
+        except (OSError, ValueError, KeyError):
+            return "AI এখন উত্তর দিতে পারছে না। একটু পরে চেষ্টা করুন।"
+        with self.db:
+            self.db.executemany("INSERT INTO ai_memory(chat,user,role,content) VALUES (?,?,?,?)", [(chat,user,"user",text[:4000]),(chat,user,"assistant",answer)])
+            self.db.execute("DELETE FROM ai_memory WHERE chat=? AND user=? AND id NOT IN (SELECT id FROM ai_memory WHERE chat=? AND user=? ORDER BY id DESC LIMIT 12)", (chat,user,chat,user))
+        return answer[:4000]
 
     def save(self, phrase, answer):
         phrase, answer = phrase.strip(), answer.strip()
@@ -81,11 +114,24 @@ class Replies:
                     self.db.execute("INSERT INTO owner VALUES (1, ?)", (user["id"],))
                 self.owner, self.code = user["id"], None
                 return "✅ আপনিই এখন মালিক।\n\n" + HELP
+            if cmd == "/reset":
+                with self.db:
+                    self.db.execute("DELETE FROM ai_memory WHERE chat=? AND user=?", (msg["chat"]["id"],user["id"]))
+                return "কথোপকথনের মেমোরি পরিষ্কার হয়েছে।"
             if user["id"] != self.owner:
                 if cmd in ("/start", "/help"):
-                    return "হ্যালো! মেসেজ পাঠান। উত্তর সেট করা থাকলে আমি রিপ্লাই দেব।"
+                    return "হ্যালো! DARK AI এর সাথে কথা বলতে মেসেজ পাঠান। /reset দিয়ে মেমোরি পরিষ্কার করুন।"
                 return None
             self.pending = None
+            if cmd == "/ai":
+                if arg.lower() in ("on","off"):
+                    self.set_setting("enabled",arg.lower())
+                return "AI: " + self.setting("enabled","on")
+            if cmd == "/prompt":
+                if arg:
+                    self.set_setting("prompt",arg[:4000])
+                    return "AI instruction updated."
+                return self.setting("prompt","Default DARK AI instruction")
             if cmd == "/add":
                 self.pending = ""
                 return "কেউ কী লিখলে আমি উত্তর দেব? সেই কথাটি পাঠান। বাতিল করতে /cancel"
@@ -111,7 +157,15 @@ class Replies:
             phrase, self.pending = self.pending, None
             return self.save(phrase, text)
         row = self.db.execute("SELECT answer FROM replies WHERE k=?", (key(text),)).fetchone()
-        return row[0] if row else None
+        if row:
+            return row[0]
+        if self.setting("enabled","on") != "on":
+            return None
+        if not private:
+            reply = msg.get("reply_to_message", {}).get("from", {})
+            if reply.get("username","").lower() != self.username and ("@" + self.username) not in text.lower():
+                return None
+        return self.ai_reply(msg,text)
 
 
 class TelegramError(Exception):
@@ -137,7 +191,23 @@ def api(token, method, **data):
 
 
 def dispatch(bot, msg, call):
-    answer = bot.handle(msg)
+    stop = threading.Event()
+    def typing():
+        while not stop.is_set():
+            try:
+                call("sendChatAction", chat_id=msg["chat"]["id"], action="typing")
+            except Exception:
+                pass
+            stop.wait(4)
+    text = msg.get("text", "").strip()
+    worker = None
+    if text and not text.startswith("/") and not msg.get("from", {}).get("is_bot") and (msg["chat"]["type"] == "private" or ("@" + bot.username) in text.lower() or msg.get("reply_to_message", {}).get("from", {}).get("username", "").lower() == bot.username):
+        worker = threading.Thread(target=typing, daemon=True)
+        worker.start()
+    try:
+        answer = bot.handle(msg)
+    finally:
+        stop.set()
     if answer is None:
         return
     payload = dict(chat_id=msg["chat"]["id"], text=answer)
